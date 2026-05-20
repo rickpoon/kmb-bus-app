@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-HK">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>九巴實時路線與 ETA 搜尋器</title>
+    <style>
+        :root { --kmb-red: #D9251C; --bg-gray: #f4f4f9; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background-color: var(--bg-gray); margin: 0; padding: 20px; color: #333; }
+        .container { max-width: 600px; margin: 0 auto; background: white; padding: 20px; border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.05); }
+        h1 { text-align: center; color: var(--kmb-red); font-size: 24px; margin-bottom: 20px; }
+        .search-box { display: flex; gap: 10px; margin-bottom: 20px; }
+        input { flex: 1; padding: 12px; border: 2px solid #ddd; border-radius: 8px; font-size: 16px; outline: none; }
+        input:focus { border-color: var(--kmb-red); }
+        button { background: var(--kmb-red); color: white; border: none; padding: 12px 24px; border-radius: 8px; font-size: 16px; cursor: pointer; font-weight: bold; }
+        button:hover { background: #b01d15; }
+        .dir-buttons { display: flex; gap: 10px; margin-bottom: 20px; display: none; }
+        .dir-btn { flex: 1; background: #e0e0e0; color: #333; padding: 10px; border-radius: 6px; text-align: center; cursor: pointer; font-size: 14px; border: 1px solid #ccc; }
+        .dir-btn.active { background: #333; color: white; border-color: #333; }
+        .loading { text-align: center; color: #666; font-style: italic; display: none; margin: 15px 0; }
+        .stop-list { display: flex; flex-direction: column; gap: 10px; }
+        .stop-card { background: #fff; border-left: 5px solid var(--kmb-red); padding: 12px 15px; border-radius: 0 8px 8px 0; box-shadow: 0 2px 5px rgba(0,0,0,0.02); display: flex; justify-content: space-between; align-items: center; }
+        .stop-info { display: flex; flex-direction: column; }
+        .stop-seq { font-size: 12px; color: #888; }
+        .stop-name { font-weight: bold; font-size: 16px; margin-top: 2px; }
+        .eta-box { text-align: right; }
+        .eta-time { color: var(--kmb-red); font-weight: bold; font-size: 16px; }
+        .eta-rmk { font-size: 11px; color: #666; margin-top: 2px; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>🚌 九巴路線實時搜尋</h1>
+    
+    <!-- 搜尋欄 -->
+    <div class="search-box">
+        <input type="text" id="routeInput" placeholder="輸入巴士路線 (例如: 265M, 968, 58X)" value="265M">
+        <button onclick="searchBusRoute()">搜尋</button>
+    </div>
+
+    <!-- 方向切換選單 -->
+    <div class="dir-buttons" id="dirContainer"></div>
+
+    <!-- 載入狀態 -->
+    <div class="loading" id="loadingText">正在搜尋路線與計算實時時間...</div>
+
+    <!-- 車站與時間列表 -->
+    <div class="stop-list" id="stopListContainer"></div>
+</div>
+
+<script>
+// 全域暫存，避免重複向政府伺服器請求相同的車站名稱
+const stopNameCache = {};
+
+async function searchBusRoute() {
+    const route = document.getElementById('routeInput').value.trim().toUpperCase();
+    if (!route) return alert('請輸入路線編號！');
+
+    const loadingText = document.getElementById('loadingText');
+    const dirContainer = document.getElementById('dirContainer');
+    const stopListContainer = document.getElementById('stopListContainer');
+    
+    loadingText.style.display = 'block';
+    stopListContainer.innerHTML = '';
+    dirContainer.style.display = 'none';
+
+    try {
+        // 1. 取得該路線的去程與回程資訊
+        const routeRes = await fetch(`https://etabus.gov.hk{route}`);
+        const routeData = await routeRes.json();
+        
+        if (!routeData.data || routeData.data.length === 0) {
+            loadingText.style.display = 'none';
+            return alert('找不到此路線，請檢查輸入是否正確。');
+        }
+
+        // 2. 渲染方向按鈕 (去程 / 回程)
+        dirContainer.innerHTML = '';
+        dirContainer.style.display = 'flex';
+        
+        routeData.data.forEach((dirInfo, index) => {
+            const btn = document.createElement('div');
+            btn.className = `dir-btn ${index === 0 ? 'active' : ''}`;
+            btn.innerText = `往 ${dirInfo.dest_tc}`;
+            btn.onclick = () => {
+                document.querySelectorAll('.dir-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                loadStopsAndETA(route, dirInfo.bound, dirInfo.service_type);
+            };
+            dirContainer.appendChild(btn);
+        });
+
+        // 預設載入第一個方向
+        await loadStopsAndETA(route, routeData.data[0].bound, routeData.data[0].service_type);
+
+    } catch (err) {
+        console.error(err);
+        alert('連線失敗，請稍後再試。');
+        loadingText.style.display = 'none';
+    }
+}
+
+async function loadStopsAndETA(route, bound, serviceType) {
+    const loadingText = document.getElementById('loadingText');
+    const stopListContainer = document.getElementById('stopListContainer');
+    
+    loadingText.style.display = 'block';
+    stopListContainer.innerHTML = '';
+
+    try {
+        // 1. 獲取該路線該方向的「車站 ID 序列」
+        const stopSeqRes = await fetch(`https://etabus.gov.hk{route}/${bound}/${serviceType}`);
+        const stopSeqData = await stopSeqRes.json();
+        const stops = stopSeqData.data;
+
+        // 2. 建立所有車站的異步請求 (提升網頁讀取速度)
+        const renderPromises = stops.map(async (stopItem) => {
+            // 2a. 獲取車站中文名字 (有快取就用快取)
+            let stopName = stopNameCache[stopItem.stop];
+            if (!stopName) {
+                const stopInfoRes = await fetch(`https://etabus.gov.hk{stopItem.stop}`);
+                const stopInfoData = await stopInfoRes.json();
+                stopName = stopInfoData.data.name_tc;
+                stopNameCache[stopItem.stop] = stopName; // 存入快取
+            }
+
+            // 2b. 獲取該車站該路線的「實時 ETA 到站時間」
+            let etaText = "暫無班次";
+            let rmkText = "";
+            try {
+                const etaRes = await fetch(`https://etabus.gov.hk{stopItem.stop}/${route}/${serviceType}`);
+                const etaData = await etaRes.json();
+                
+                // 過濾並找出屬於這個方向(dir)的下一班車
+                const matchingEta = etaData.data.find(item => item.dir === bound.toUpperCase() && item.eta_seq === 1);
+                
+                if (matchingEta && matchingEta.eta) {
+                    // 計算倒數時間 (預計到站 - 系統生成時間)
+                    const etaTime = new Date(matchingEta.eta);
+                    const nowTime = new Date(etaData.generated_timestamp);
+                    const diffMins = Math.max(0, Math.round((etaTime - nowTime) / 1000 / 60));
+                    
+                    etaText = diffMins === 0 ? "即將抵達" : `${diffMins} 分鐘`;
+                    rmkText = matchingEta.rmk_tc || "";
+                }
+            } catch (e) {
+                etaText = "更正中";
+            }
+
+            // 返回 HTML 結構與排序序號
+            return {
+                seq: stopItem.seq,
+                html: `
+                    <div class="stop-card">
+                        <div class="stop-info">
+                            <span class="stop-seq">第 ${stopItem.seq} 站</span>
+                            <span class="stop-name">${stopName}</span>
+                        </div>
+                        <div class="eta-box">
+                            <span class="eta-time">${etaText}</span>
+                            <div class="eta-rmk">${rmkText}</div>
+                        </div>
+                    </div>
+                `
+            };
+        });
+
+        // 3. 等待所有車站數據下載完成，並按順序渲染到網頁上
+        const resolvedStops = await Promise.all(renderPromises);
+        resolvedStops.sort((a, b) => a.seq - b.seq); // 確保車站順序正確
+        
+        stopListContainer.innerHTML = resolvedStops.map(s => s.html).join('');
+        loadingText.style.display = 'none';
+
+    } catch (err) {
+        console.error(err);
+        stopListContainer.innerHTML = '<p style="text-align:center;color:red;">載入站點資料失敗</p>';
+        loadingText.style.display = 'none';
+    }
+}
+
+// 網頁開啟時預設搜尋一次 265M
+window.onload = () => { searchBusRoute(); };
+</script>
+
+</body>
+</html>
